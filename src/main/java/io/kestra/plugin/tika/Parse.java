@@ -31,10 +31,14 @@ import org.apache.tika.parser.pdf.PDFParser;
 import org.apache.tika.parser.pdf.PDFParserConfig;
 import org.apache.tika.parser.txt.TXTParser;
 import org.apache.tika.sax.BodyContentHandler;
+import org.apache.tika.sax.ContentHandlerDecorator;
 import org.apache.tika.sax.ToXMLContentHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xml.sax.Attributes;
 import org.xml.sax.ContentHandler;
+import org.xml.sax.SAXException;
+import org.xml.sax.helpers.AttributesImpl;
 import org.xml.sax.helpers.DefaultHandler;
 
 import java.io.BufferedInputStream;
@@ -51,6 +55,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @SuperBuilder
@@ -207,15 +213,17 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
     private Property<Integer> charactersLimit;
 
     @Schema(
-        title = "Keep Apache Tika 3 metadata key names",
-        description = "Apache Tika 4 renamed most keys of `result.metadata` (for example `pdf:PDFVersion` became `pdf:pdf-version`, `access_permission:can_print` became `access-permission:can-print`, `width` became `img:width` and `imagereader:NumImages` became `tk:num-images`). " +
-            "When true (default), keys are converted back to their Tika 3 names with Tika's `LegacyKeyMigrationFilter` so existing flows keep working; keys without a legacy name (e.g. `Content-Type`, `tiff:*`, Dublin Core) are unchanged. " +
+        title = "Keep Apache Tika 3 metadata keys and embedded names",
+        description = "Apache Tika 4 renamed most keys of `result.metadata` (for example `pdf:PDFVersion` became `pdf:pdf-version`, `access_permission:can_print` became `access-permission:can-print`, `width` became `img:width` and `imagereader:NumImages` became `tk:num-images`) and added a hyphen to generated embedded image names (`image0.jpg` became `image-0.jpg` in `result.embedded` and `embedded:` XHTML references). " +
+            "When true (default), metadata keys are converted back to their Tika 3 names with Tika's `LegacyKeyMigrationFilter` (keys without a legacy name such as `Content-Type`, `tiff:*`, and Dublin Core are unchanged) and generated embedded image names (`image-<n>`) are mapped back to `image<n>` so existing flows keep working. " +
             "When false, the Tika 4 names are returned as is. " +
             "The default may change to false in a future release, so new flows should set this to false and read the Tika 4 names."
     )
     @Builder.Default
     @PluginProperty(group = "advanced")
     private Property<Boolean> legacyMetadataKeys = Property.ofValue(true);
+
+    private static final Pattern TIKA4_GENERATED_IMAGE_NAME = Pattern.compile("^image-(\\d+)(\\.[^/]*)?$");
 
     static {
         LoggerFactory.getLogger("org.apache.pdfbox");
@@ -300,6 +308,8 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
             metadata.set("Content-Type", mediaType.toString());
         }
 
+        boolean legacyMode = runContext.render(this.legacyMetadataKeys).as(Boolean.class).orElse(true);
+
         EmbeddedDocumentExtractor embeddedDocumentExtractor = new EmbeddedDocumentExtractor(
             mimeTypes,
             (parser instanceof AutoDetectParser)
@@ -307,6 +317,7 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
                 : detector,
             logger,
             runContext.render(this.extractEmbedded).as(Boolean.class).orElse(false),
+            legacyMode,
             runContext
         );
 
@@ -316,9 +327,14 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
         var writeLimit = runContext.render(charactersLimit).as(Integer.class).orElse(-1);
 
         if (type == ContentType.XHTML) {
-            handler = new ToXMLContentHandler();
+            handler = legacyMode
+                ? new LegacyEmbeddedContentHandler(new ToXMLContentHandler())
+                : new ToXMLContentHandler();
         } else if (type == ContentType.XHTML_NO_HEADER) {
-            handler = new BodyContentHandler(new ToXMLContentHandler());
+            ContentHandler xmlHandler = legacyMode
+                ? new LegacyEmbeddedContentHandler(new ToXMLContentHandler())
+                : new ToXMLContentHandler();
+            handler = new BodyContentHandler(xmlHandler);
         } else {
             handler = new BodyContentHandler(writeLimit);
         }
@@ -379,7 +395,7 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
             // Tika 4 renamed most metadata keys. Convert them back to the Tika 3 names (V4_TO_V3 is the
             // filter's default direction) so that flows reading keys by name keep working.
             // Done before building the content so that the metadata-as-content fallback uses the same keys.
-            if (runContext.render(this.legacyMetadataKeys).as(Boolean.class).orElse(true)) {
+            if (legacyMode) {
                 new LegacyKeyMigrationFilter().filter(List.of(metadata));
             }
 
@@ -433,11 +449,74 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
             .collect(Collectors.joining("\n"));
     }
 
+    /**
+     * Maps Tika 4 generated embedded image names ({@code image-0.jpg}) back to the Tika 3 format
+     * ({@code image0.jpg}) so flows referencing embedded keys or {@code embedded:} XHTML attributes
+     * keep working when legacy mode is enabled.
+     */
+    static String toLegacyEmbeddedImageName(String name) {
+        Matcher matcher = TIKA4_GENERATED_IMAGE_NAME.matcher(name);
+        if (!matcher.matches()) {
+            return name;
+        }
+        String extension = matcher.group(2);
+        return extension != null ? "image" + matcher.group(1) + extension : "image" + matcher.group(1);
+    }
+
+    static class LegacyEmbeddedContentHandler extends ContentHandlerDecorator {
+        private static final String EMBEDDED_PREFIX = "embedded:";
+
+        LegacyEmbeddedContentHandler(ContentHandler handler) {
+            super(handler);
+        }
+
+        @Override
+        public void startElement(String uri, String localName, String qName, Attributes atts) throws SAXException {
+            if ("img".equalsIgnoreCase(localName) || "img".equalsIgnoreCase(qName)) {
+                atts = rewriteEmbeddedAttributes(atts);
+            }
+            super.startElement(uri, localName, qName, atts);
+        }
+
+        private static Attributes rewriteEmbeddedAttributes(Attributes atts) {
+            int srcIndex = -1;
+            String embeddedName = null;
+            for (int i = 0; i < atts.getLength(); i++) {
+                if ("src".equals(atts.getLocalName(i)) || "src".equals(atts.getQName(i))) {
+                    String value = atts.getValue(i);
+                    if (value != null && value.startsWith(EMBEDDED_PREFIX)) {
+                        srcIndex = i;
+                        embeddedName = value.substring(EMBEDDED_PREFIX.length());
+                    }
+                    break;
+                }
+            }
+            if (embeddedName == null) {
+                return atts;
+            }
+            String legacyName = toLegacyEmbeddedImageName(embeddedName);
+            if (legacyName.equals(embeddedName)) {
+                return atts;
+            }
+
+            AttributesImpl updated = new AttributesImpl(atts);
+            updated.setValue(srcIndex, EMBEDDED_PREFIX + legacyName);
+            for (int i = 0; i < updated.getLength(); i++) {
+                if (("alt".equals(updated.getLocalName(i)) || "alt".equals(updated.getQName(i)))
+                    && embeddedName.equals(updated.getValue(i))) {
+                    updated.setValue(i, legacyName);
+                }
+            }
+            return updated;
+        }
+    }
+
     public static class EmbeddedDocumentExtractor implements org.apache.tika.extractor.EmbeddedDocumentExtractor {
         private final MimeTypes mimeTypes;
         private final Detector detector;
         private final Logger logger;
         private final Boolean parseEmbedded;
+        private final boolean legacyEmbeddedNames;
         private final RunContext runContext;
         private int fileCount = 0;
         private final Map<String, URI> extracted = new HashMap<>();
@@ -449,10 +528,22 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
             Boolean parseEmbedded,
             RunContext runContext
         ) {
+            this(mimeTypes, detector, logger, parseEmbedded, false, runContext);
+        }
+
+        public EmbeddedDocumentExtractor(
+            MimeTypes mimeTypes,
+            Detector detector,
+            Logger logger,
+            Boolean parseEmbedded,
+            boolean legacyEmbeddedNames,
+            RunContext runContext
+        ) {
             this.mimeTypes = mimeTypes;
             this.detector = detector;
             this.logger = logger;
             this.parseEmbedded = parseEmbedded;
+            this.legacyEmbeddedNames = legacyEmbeddedNames;
             this.runContext = runContext;
         }
 
@@ -503,6 +594,12 @@ public class Parse extends Task implements RunnableTask<Parse.Output> {
                 } catch (MimeTypeException e) {
                     logger.debug("Unable to detect MIME type on {}", name);
                 }
+            }
+
+            // Only remap synthetic names generated by Tika 4 (flagged with RESOURCE_NAME_EXTENSION_INFERRED)
+            // so real attachments literally named e.g. image-0.jpg are left untouched.
+            if (legacyEmbeddedNames && Boolean.parseBoolean(metadata.get(TikaCoreProperties.RESOURCE_NAME_EXTENSION_INFERRED))) {
+                name = toLegacyEmbeddedImageName(name);
             }
 
             return name;

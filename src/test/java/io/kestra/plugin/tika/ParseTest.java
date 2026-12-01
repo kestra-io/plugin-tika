@@ -41,7 +41,7 @@ class ParseTest {
     static Stream<Arguments> noOcrSource() {
         return Stream.of(
             Arguments.of("docs/full.pdf", Parse.ContentType.XHTML, OcrConfig.Strategy.NO_OCR, "<p>subsample" , 46),
-            Arguments.of("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, OcrConfig.Strategy.NO_OCR, "<img src=\"embedded:image-0.jpg\" alt=\"image-0.jpg\" /></div>" , 1),
+            Arguments.of("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, OcrConfig.Strategy.NO_OCR, "<img src=\"embedded:image0.jpg\" alt=\"image0.jpg\" /></div>" , 1),
             Arguments.of("docs/multi.pdf", Parse.ContentType.TEXT, OcrConfig.Strategy.NO_OCR, "3 Aliquam erat volutpat" , 1),
             Arguments.of("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, OcrConfig.Strategy.OCR_AND_TEXT_EXTRACTION, "This is an example" , 1),
             Arguments.of("docs/simple-text.pdf", Parse.ContentType.TEXT, OcrConfig.Strategy.NO_OCR, "This is supposed to be an output for Tika Plugin", 0),
@@ -172,11 +172,7 @@ class ParseTest {
         );
     }
 
-    private Map<String, Object> parseMetadata(String doc) throws Exception {
-        return parseMetadata(doc, null);
-    }
-
-    private Map<String, Object> parseMetadata(String doc, Property<Boolean> legacyMetadataKeys) throws Exception {
+    private Parse.Parsed parseDocument(String doc, Parse.ContentType contentType, boolean extractEmbedded, Property<Boolean> legacyMetadataKeys) throws Exception {
         URL resource = ParseTest.class.getClassLoader().getResource(doc);
 
         URI storage = storageInterface.put(
@@ -188,13 +184,22 @@ class ParseTest {
 
         Parse.ParseBuilder<?, ?> builder = Parse.builder()
             .from(Property.ofValue(storage.toString()))
+            .extractEmbedded(Property.ofValue(extractEmbedded))
             .store(Property.ofValue(false))
-            .contentType(Property.ofValue(Parse.ContentType.TEXT));
+            .contentType(Property.ofValue(contentType));
         if (legacyMetadataKeys != null) {
             builder.legacyMetadataKeys(legacyMetadataKeys);
         }
 
-        return builder.build().run(runContextFactory.of(ImmutableMap.of())).getResult().getMetadata();
+        return builder.build().run(runContextFactory.of(ImmutableMap.of())).getResult();
+    }
+
+    private Map<String, Object> parseMetadata(String doc) throws Exception {
+        return parseMetadata(doc, null);
+    }
+
+    private Map<String, Object> parseMetadata(String doc, Property<Boolean> legacyMetadataKeys) throws Exception {
+        return parseDocument(doc, Parse.ContentType.TEXT, false, legacyMetadataKeys).getMetadata();
     }
 
     @Test
@@ -254,5 +259,43 @@ class ParseTest {
 
         assertThat(metadata, hasKey("pdf:pdf-version"));
         assertThat(metadata, not(hasKey("pdf:PDFVersion")));
+    }
+
+    @Test
+    void embeddedImagesKeepTika3NamesByDefault() throws Exception {
+        Parse.Parsed result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, null);
+
+        assertThat(result.getEmbedded(), hasKey("image0.jpg"));
+        assertThat(result.getEmbedded(), not(hasKey("image-0.jpg")));
+        assertThat(result.getContent(), containsString("<img src=\"embedded:image0.jpg\" alt=\"image0.jpg\" />"));
+    }
+
+    @Test
+    void embeddedImagesUseTika4NamesWhenLegacyDisabled() throws Exception {
+        Parse.Parsed result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, Property.ofValue(false));
+
+        assertThat(result.getEmbedded(), hasKey("image-0.jpg"));
+        assertThat(result.getEmbedded(), not(hasKey("image0.jpg")));
+        assertThat(result.getContent(), containsString("<img src=\"embedded:image-0.jpg\" alt=\"image-0.jpg\" />"));
+    }
+
+    @Test
+    void embeddedImagesKeepTika3NamesInFullXhtmlByDefault() throws Exception {
+        Parse.Parsed legacy = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, null);
+        assertThat(legacy.getEmbedded(), hasKey("image0.jpg"));
+        assertThat(legacy.getContent(), containsString("<img src=\"embedded:image0.jpg\" alt=\"image0.jpg\" />"));
+
+        Parse.Parsed modern = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, Property.ofValue(false));
+        assertThat(modern.getEmbedded(), hasKey("image-0.jpg"));
+        assertThat(modern.getContent(), containsString("<img src=\"embedded:image-0.jpg\" alt=\"image-0.jpg\" />"));
+    }
+
+    @Test
+    void toLegacyEmbeddedImageNameOnlyMapsGeneratedImageNames() {
+        assertThat(Parse.toLegacyEmbeddedImageName("image-0.jpg"), is("image0.jpg"));
+        assertThat(Parse.toLegacyEmbeddedImageName("image-12.png"), is("image12.png"));
+        assertThat(Parse.toLegacyEmbeddedImageName("image-0"), is("image0"));
+        assertThat(Parse.toLegacyEmbeddedImageName("my-image-0.jpg"), is("my-image-0.jpg"));
+        assertThat(Parse.toLegacyEmbeddedImageName("report-2025.pdf"), is("report-2025.pdf"));
     }
 }
