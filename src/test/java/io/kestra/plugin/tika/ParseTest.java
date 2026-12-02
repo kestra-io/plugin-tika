@@ -172,23 +172,23 @@ class ParseTest {
         );
     }
 
-    private Parse.Parsed parseDocument(String doc, Parse.ContentType contentType, boolean extractEmbedded, Property<Boolean> legacyMetadataKeys) throws Exception {
-        URL resource = ParseTest.class.getClassLoader().getResource(doc);
+    private Parse.Parsed parseDocument(String doc, Parse.ContentType contentType, boolean extractEmbedded, Property<Boolean> legacyTika3Names) throws Exception {
+        var resource = ParseTest.class.getClassLoader().getResource(doc);
 
-        URI storage = storageInterface.put(
+        var storage = storageInterface.put(
             TenantService.MAIN_TENANT,
             null,
             new URI("/" + IdUtils.create()),
             new FileInputStream(Objects.requireNonNull(resource).getFile())
         );
 
-        Parse.ParseBuilder<?, ?> builder = Parse.builder()
+        var builder = Parse.builder()
             .from(Property.ofValue(storage.toString()))
             .extractEmbedded(Property.ofValue(extractEmbedded))
             .store(Property.ofValue(false))
             .contentType(Property.ofValue(contentType));
-        if (legacyMetadataKeys != null) {
-            builder.legacyMetadataKeys(legacyMetadataKeys);
+        if (legacyTika3Names != null) {
+            builder.legacyTika3Names(legacyTika3Names);
         }
 
         return builder.build().run(runContextFactory.of(ImmutableMap.of())).getResult();
@@ -198,13 +198,13 @@ class ParseTest {
         return parseMetadata(doc, null);
     }
 
-    private Map<String, Object> parseMetadata(String doc, Property<Boolean> legacyMetadataKeys) throws Exception {
-        return parseDocument(doc, Parse.ContentType.TEXT, false, legacyMetadataKeys).getMetadata();
+    private Map<String, Object> parseMetadata(String doc, Property<Boolean> legacyTika3Names) throws Exception {
+        return parseDocument(doc, Parse.ContentType.TEXT, false, legacyTika3Names).getMetadata();
     }
 
     @Test
     void pdfMetadataKeepsTika3KeysByDefault() throws Exception {
-        Map<String, Object> metadata = parseMetadata("docs/full.pdf");
+        var metadata = parseMetadata("docs/full.pdf");
 
         assertThat(metadata, hasKey("pdf:PDFVersion"));
         assertThat(metadata, hasKey("access_permission:can_print"));
@@ -215,7 +215,7 @@ class ParseTest {
 
     @Test
     void imageMetadataKeepsTika3KeysByDefault() throws Exception {
-        Map<String, Object> metadata = parseMetadata("docs/image.png");
+        var metadata = parseMetadata("docs/image.png");
 
         assertThat(metadata, hasKey("width"));
         assertThat(metadata, hasKey("height"));
@@ -229,7 +229,7 @@ class ParseTest {
 
     @Test
     void pdfMetadataUsesTika4KeysWhenLegacyDisabled() throws Exception {
-        Map<String, Object> metadata = parseMetadata("docs/full.pdf", Property.ofValue(false));
+        var metadata = parseMetadata("docs/full.pdf", Property.ofValue(false));
 
         assertThat(metadata, hasKey("pdf:pdf-version"));
         assertThat(metadata, hasKey("access-permission:can-print"));
@@ -240,7 +240,7 @@ class ParseTest {
 
     @Test
     void imageMetadataUsesTika4KeysWhenLegacyDisabled() throws Exception {
-        Map<String, Object> metadata = parseMetadata("docs/image.png", Property.ofValue(false));
+        var metadata = parseMetadata("docs/image.png", Property.ofValue(false));
 
         assertThat(metadata, hasKey("img:width"));
         assertThat(metadata, hasKey("img:height"));
@@ -254,8 +254,8 @@ class ParseTest {
     }
 
     @Test
-    void legacyMetadataKeysIsRenderedFromExpression() throws Exception {
-        Map<String, Object> metadata = parseMetadata("docs/full.pdf", Property.ofExpression("{{ false }}"));
+    void legacyTika3NamesIsRenderedFromExpression() throws Exception {
+        var metadata = parseMetadata("docs/full.pdf", Property.ofExpression("{{ false }}"));
 
         assertThat(metadata, hasKey("pdf:pdf-version"));
         assertThat(metadata, not(hasKey("pdf:PDFVersion")));
@@ -263,7 +263,7 @@ class ParseTest {
 
     @Test
     void embeddedImagesKeepTika3NamesByDefault() throws Exception {
-        Parse.Parsed result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, null);
+        var result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, null);
 
         assertThat(result.getEmbedded(), hasKey("image0.jpg"));
         assertThat(result.getEmbedded(), not(hasKey("image-0.jpg")));
@@ -272,7 +272,7 @@ class ParseTest {
 
     @Test
     void embeddedImagesUseTika4NamesWhenLegacyDisabled() throws Exception {
-        Parse.Parsed result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, Property.ofValue(false));
+        var result = parseDocument("docs/image.pdf", Parse.ContentType.XHTML_NO_HEADER, true, Property.ofValue(false));
 
         assertThat(result.getEmbedded(), hasKey("image-0.jpg"));
         assertThat(result.getEmbedded(), not(hasKey("image0.jpg")));
@@ -281,11 +281,11 @@ class ParseTest {
 
     @Test
     void embeddedImagesKeepTika3NamesInFullXhtmlByDefault() throws Exception {
-        Parse.Parsed legacy = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, null);
+        var legacy = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, null);
         assertThat(legacy.getEmbedded(), hasKey("image0.jpg"));
         assertThat(legacy.getContent(), containsString("<img src=\"embedded:image0.jpg\" alt=\"image0.jpg\" />"));
 
-        Parse.Parsed modern = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, Property.ofValue(false));
+        var modern = parseDocument("docs/image.pdf", Parse.ContentType.XHTML, true, Property.ofValue(false));
         assertThat(modern.getEmbedded(), hasKey("image-0.jpg"));
         assertThat(modern.getContent(), containsString("<img src=\"embedded:image-0.jpg\" alt=\"image-0.jpg\" />"));
     }
